@@ -1,4 +1,4 @@
-"""Research option market-making with Black-Scholes valuation and delta hedging."""
+"""Research option market-making with Heston valuation (and BS fallback) and delta hedging."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ import argparse
 import json
 import math
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from heston_model import HestonParams, heston_price_delta
 from tehran_mm import normalize_order_book, normalize_trades
 
 
@@ -31,7 +32,9 @@ class OptionContract:
         object.__setattr__(self, "option_type", option_type)
         if self.strike <= 0 or self.multiplier <= 0:
             raise ValueError("strike and multiplier must be positive")
-        if isinstance(self.expiry, str):
+        if isinstance(self.expiry, datetime):
+            object.__setattr__(self, "expiry", self.expiry.date())
+        elif isinstance(self.expiry, str):
             try:
                 object.__setattr__(self, "expiry", date.fromisoformat(self.expiry))
             except ValueError as error:
@@ -40,8 +43,9 @@ class OptionContract:
 
 @dataclass(frozen=True)
 class OptionMarketMakerConfig:
-    annual_volatility: float
     risk_free_rate: float
+    heston_params: HestonParams | None = None
+    annual_volatility: float = 0.3
     dividend_yield: float = 0.0
     option_tick_size: float = 1.0
     order_size: int = 1
@@ -57,8 +61,8 @@ class OptionMarketMakerConfig:
     allow_short_hedge: bool = False
 
     def __post_init__(self) -> None:
-        if self.annual_volatility <= 0:
-            raise ValueError("annual_volatility must be positive")
+        if self.heston_params is None and self.annual_volatility <= 0:
+            raise ValueError("annual_volatility must be positive when heston_params is None")
         if self.option_tick_size <= 0:
             raise ValueError("option_tick_size must be positive")
         if min(
@@ -79,7 +83,7 @@ class OptionMarketMakerConfig:
 
 
 def _normal_cdf(value: float) -> float:
-    return 0.5 * (1 + math.erf(value / math.sqrt(2)))
+    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
 
 
 def black_scholes_price_delta(
@@ -91,7 +95,7 @@ def black_scholes_price_delta(
     option_type: str,
     dividend_yield: float = 0.0,
 ) -> tuple[float, float]:
-    """Return European option value and spot delta, per underlying share."""
+    """Return European option value and spot delta under Black-Scholes (fallback)."""
     if spot <= 0 or strike <= 0 or volatility <= 0:
         raise ValueError("spot, strike, and volatility must be positive")
     option_type = option_type.lower()
@@ -108,23 +112,29 @@ def black_scholes_price_delta(
         + (risk_free_rate - dividend_yield + 0.5 * volatility**2) * time_years
     ) / (volatility * root_time)
     d2 = d1 - volatility * root_time
-    discounted_spot = spot * math.exp(-dividend_yield * time_years)
-    discounted_strike = strike * math.exp(-risk_free_rate * time_years)
+    disc_q = math.exp(-dividend_yield * time_years)
+    disc_r = math.exp(-risk_free_rate * time_years)
     if option_type == "call":
-        price = discounted_spot * _normal_cdf(d1) - discounted_strike * _normal_cdf(d2)
-        delta = math.exp(-dividend_yield * time_years) * _normal_cdf(d1)
+        price = spot * disc_q * _normal_cdf(d1) - strike * disc_r * _normal_cdf(d2)
+        delta = disc_q * _normal_cdf(d1)
     else:
-        price = discounted_strike * _normal_cdf(-d2) - discounted_spot * _normal_cdf(-d1)
-        delta = math.exp(-dividend_yield * time_years) * (_normal_cdf(d1) - 1)
+        price = strike * disc_r * _normal_cdf(-d2) - spot * disc_q * _normal_cdf(-d1)
+        delta = disc_q * (_normal_cdf(d1) - 1.0)
     return max(price, 0.0), delta
 
 
 def _floor_tick(price: float, tick_size: float) -> float:
-    return math.floor(price / tick_size + 1e-12) * tick_size
+    return round(math.floor(price / tick_size + 1e-12) * tick_size, 8)
 
 
 def _ceil_tick(price: float, tick_size: float) -> float:
-    return math.ceil(price / tick_size - 1e-12) * tick_size
+    return round(math.ceil(price / tick_size - 1e-12) * tick_size, 8)
+
+
+def _floor_lot(volume: int, lot_size: int) -> int:
+    if volume <= 0:
+        return 0
+    return (volume // lot_size) * lot_size
 
 
 def _years_to_expiry(timestamp: pd.Timestamp, expiry: date) -> float:
@@ -139,12 +149,7 @@ def backtest_option_market_making(
     contract: OptionContract,
     config: OptionMarketMakerConfig,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    """Replay an option market, hedge its delta using the underlying best quotes.
-
-    Option orders fill only on trade-throughs. The hedge is rebalanced at option
-    book snapshots against the latest underlying snapshot; queue priority,
-    collateral, exercise settlement, and closing costs are not modeled.
-    """
+    """Replay an option market, hedge its delta using the underlying best quotes."""
     option_book = normalize_order_book(option_order_book)
     option_tape = normalize_trades(option_trades)
     underlying_book = normalize_order_book(underlying_order_book)
@@ -157,7 +162,7 @@ def backtest_option_market_making(
 
     underlying_book["mid"] = (
         underlying_book["best_bid"] + underlying_book["best_ask"]
-    ) / 2
+    ) / 2.0
     underlying_times = underlying_book["timestamp"].to_numpy()
     option_spots: list[float] = []
     option_hedge_rows: list[pd.Series] = []
@@ -176,10 +181,21 @@ def backtest_option_market_making(
     cash = 0.0
     total_fees = 0.0
     peak_inventory = 0
+    skipped_crossed_quotes = 0
     option_trade_cursor = 0
     quotes: list[dict[str, Any]] = []
     fills: list[dict[str, Any]] = []
     hedges: list[dict[str, Any]] = []
+
+    tape_times = option_tape["timestamp"].tolist()
+    tape_prices = option_tape["price"].astype(float).tolist()
+    tape_volumes = option_tape["volume"].astype(float).tolist()
+
+    effective_vol = (
+        math.sqrt(config.heston_params.v0)
+        if config.heston_params is not None
+        else config.annual_volatility
+    )
 
     def rebalance_hedge(
         timestamp: pd.Timestamp,
@@ -203,8 +219,7 @@ def backtest_option_market_making(
             hedge_row["best_ask"] if buy_hedge else hedge_row["best_bid"]
         )
         available = int(hedge_row["ask_size"] if buy_hedge else hedge_row["bid_size"])
-        hedge_quantity = min(abs(hedge_change), available)
-        hedge_quantity = hedge_quantity // config.hedge_lot_size * config.hedge_lot_size
+        hedge_quantity = _floor_lot(min(abs(hedge_change), available), config.hedge_lot_size)
         if not hedge_quantity:
             return
 
@@ -229,10 +244,21 @@ def backtest_option_market_making(
         )
 
     def option_value_delta(timestamp: pd.Timestamp, spot: float) -> tuple[float, float]:
+        time_years = _years_to_expiry(timestamp, contract.expiry)
+        if config.heston_params is not None:
+            return heston_price_delta(
+                spot=spot,
+                strike=contract.strike,
+                time_years=time_years,
+                risk_free_rate=config.risk_free_rate,
+                params=config.heston_params,
+                option_type=contract.option_type,
+                dividend_yield=config.dividend_yield,
+            )
         return black_scholes_price_delta(
             spot=spot,
             strike=contract.strike,
-            time_years=_years_to_expiry(timestamp, contract.expiry),
+            time_years=time_years,
             risk_free_rate=config.risk_free_rate,
             volatility=config.annual_volatility,
             option_type=contract.option_type,
@@ -252,12 +278,13 @@ def backtest_option_market_making(
             config.option_tick_size * config.min_half_spread_ticks,
             abs(delta)
             * spot
-            * config.annual_volatility
-            * math.sqrt(1 / 252)
+            * effective_vol
+            * math.sqrt(1.0 / 252.0)
             * config.volatility_spread_multiplier,
         )
+        skew_ratio = min(max(position / config.max_inventory, -1.0), 1.0)
         center = fair_value - (
-            config.inventory_skew * position / config.max_inventory * half_spread
+            config.inventory_skew * skew_ratio * half_spread
         )
         bid = _floor_tick(center - half_spread, config.option_tick_size)
         ask = _ceil_tick(center + half_spread, config.option_tick_size)
@@ -268,6 +295,7 @@ def backtest_option_market_making(
         if pd.notna(row["upper_limit"]):
             ask = min(ask, float(row["upper_limit"]))
         if bid <= 0 or ask <= bid:
+            skipped_crossed_quotes += 1
             continue
 
         quotes.append(
@@ -285,60 +313,69 @@ def backtest_option_market_making(
         )
         bid_remaining = config.order_size
         ask_remaining = config.order_size
-        while (
-            option_trade_cursor < len(option_tape)
-            and option_tape.iloc[option_trade_cursor]["timestamp"] <= timestamp
-        ):
+        while option_trade_cursor < len(tape_times) and tape_times[option_trade_cursor] <= timestamp:
             option_trade_cursor += 1
         next_timestamp = option_book.iloc[index + 1]["timestamp"]
         while (
-            option_trade_cursor < len(option_tape)
-            and option_tape.iloc[option_trade_cursor]["timestamp"] < next_timestamp
+            option_trade_cursor < len(tape_times)
+            and tape_times[option_trade_cursor] < next_timestamp
         ):
-            tape_row = option_tape.iloc[option_trade_cursor]
+            trade_price = tape_prices[option_trade_cursor]
+            raw_volume = tape_volumes[option_trade_cursor]
+            trade_time = tape_times[option_trade_cursor]
             option_trade_cursor += 1
-            volume = int(float(tape_row["volume"]) * config.execution_fraction)
-            volume = min(volume, config.order_size)
-            volume = volume // config.option_lot_size * config.option_lot_size
+
+            volume = _floor_lot(
+                min(int(raw_volume * config.execution_fraction), config.order_size),
+                config.option_lot_size,
+            )
             if volume <= 0:
                 continue
 
-            side = None
-            price = None
-            if float(tape_row["price"]) < bid:
-                volume = min(volume, bid_remaining, config.max_inventory - position)
+            if trade_price < bid:
+                fill_vol = _floor_lot(
+                    min(volume, bid_remaining, config.max_inventory - position),
+                    config.option_lot_size,
+                )
+                if fill_vol <= 0:
+                    continue
                 side, price = "buy", bid
-            elif float(tape_row["price"]) > ask:
+                bid_remaining -= fill_vol
+                position += fill_vol
+                notional = price * fill_vol * contract.multiplier
+                fee = notional * config.fee_rate
+                cash -= notional + fee
+            elif trade_price > ask:
                 sell_capacity = (
                     config.max_inventory + position
                     if config.allow_short_options
                     else position
                 )
-                volume = min(volume, ask_remaining, sell_capacity)
+                fill_vol = _floor_lot(
+                    min(volume, ask_remaining, sell_capacity),
+                    config.option_lot_size,
+                )
+                if fill_vol <= 0:
+                    continue
                 side, price = "sell", ask
-            if volume <= 0 or side is None or price is None:
-                continue
-            volume = volume // config.option_lot_size * config.option_lot_size
-            if volume <= 0:
-                continue
-            notional = price * volume * contract.multiplier
-            fee = notional * config.fee_rate
-            cash += -notional - fee if side == "buy" else notional - fee
-            position += volume if side == "buy" else -volume
-            if side == "buy":
-                bid_remaining -= volume
+                ask_remaining -= fill_vol
+                position -= fill_vol
+                notional = price * fill_vol * contract.multiplier
+                fee = notional * config.fee_rate
+                cash += notional - fee
             else:
-                ask_remaining -= volume
+                continue
+
             peak_inventory = max(peak_inventory, abs(position))
             total_fees += fee
             fills.append(
                 {
-                    "timestamp": tape_row["timestamp"],
+                    "timestamp": trade_time,
                     "side": side,
                     "price": price,
-                    "contracts": volume,
+                    "contracts": fill_vol,
                     "fee": fee,
-                    "trade_price": float(tape_row["price"]),
+                    "trade_price": trade_price,
                     "inventory_after": position,
                 }
             )
@@ -356,6 +393,7 @@ def backtest_option_market_making(
         + hedge_shares * final_underlying_mid
     )
     summary = {
+        "pricing_model": "heston" if config.heston_params is not None else "black_scholes",
         "net_pnl": final_pnl,
         "cash": cash,
         "option_inventory": position,
@@ -367,7 +405,9 @@ def backtest_option_market_making(
         ),
         "fees": total_fees,
         "fill_count": len(fills),
+        "hedge_count": len(hedges),
         "max_abs_option_inventory": peak_inventory,
+        "skipped_crossed_quotes": skipped_crossed_quotes,
         "contract": {
             **asdict(contract),
             "expiry": contract.expiry.isoformat(),
@@ -408,6 +448,8 @@ def fetch_finpy_option_data(
     underlying_symbol: str,
     start_date: str,
     end_date: str,
+    *,
+    jalali_date: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Fetch histories by ticker; the contract metadata must be supplied separately."""
     try:
@@ -422,7 +464,7 @@ def fetch_finpy_option_data(
             stock=symbol,
             start_date=start_date,
             end_date=end_date,
-            jalali_date=False,
+            jalali_date=jalali_date,
             combined_datatime=True,
             show_progress=False,
         )
@@ -439,7 +481,7 @@ def fetch_finpy_option_data(
         stock=option_symbol,
         start_date=start_date,
         end_date=end_date,
-        jalali_date=False,
+        jalali_date=jalali_date,
         combined_datatime=True,
         show_progress=False,
     )
@@ -461,7 +503,14 @@ def main() -> None:
     parser.add_argument("--multiplier", type=int, required=True)
     parser.add_argument("--start-date", required=True, help="Jalali date: YYYY-MM-DD")
     parser.add_argument("--end-date", required=True, help="Jalali date: YYYY-MM-DD")
-    parser.add_argument("--volatility", type=float, required=True, help="Annual decimal")
+    parser.add_argument("--gregorian", action="store_true", help="Treat dates as Gregorian")
+    parser.add_argument("--pricing-model", choices=("heston", "bs"), default="heston")
+    parser.add_argument("--volatility", type=float, default=0.35, help="BS fallback vol")
+    parser.add_argument("--heston-v0", type=float, default=0.12)
+    parser.add_argument("--heston-kappa", type=float, default=2.0)
+    parser.add_argument("--heston-theta", type=float, default=0.12)
+    parser.add_argument("--heston-sigma", type=float, default=0.5)
+    parser.add_argument("--heston-rho", type=float, default=-0.6)
     parser.add_argument("--risk-free-rate", type=float, required=True, help="Annual decimal")
     parser.add_argument("--dividend-yield", type=float, default=0.0)
     parser.add_argument("--option-tick-size", type=float, required=True)
@@ -480,9 +529,21 @@ def main() -> None:
         expiry=date.fromisoformat(args.expiry),
         multiplier=args.multiplier,
     )
+    heston_params = (
+        HestonParams(
+            v0=args.heston_v0,
+            kappa=args.heston_kappa,
+            theta=args.heston_theta,
+            sigma=args.heston_sigma,
+            rho=args.heston_rho,
+        )
+        if args.pricing_model == "heston"
+        else None
+    )
     config = OptionMarketMakerConfig(
-        annual_volatility=args.volatility,
         risk_free_rate=args.risk_free_rate,
+        heston_params=heston_params,
+        annual_volatility=args.volatility,
         dividend_yield=args.dividend_yield,
         option_tick_size=args.option_tick_size,
         max_inventory=args.max_inventory,
@@ -495,6 +556,7 @@ def main() -> None:
         args.underlying_symbol,
         args.start_date,
         args.end_date,
+        jalali_date=not args.gregorian,
     )
     quotes, fills, hedges, summary = backtest_option_market_making(
         option_book, option_trades, underlying_book, contract, config
