@@ -125,3 +125,33 @@ python options_mm.py \
   --fee-rate 0.001 \
   --output option-results/khodro_call
 ```
+۷.۳. جفت اختیار Call/Put دلتا-خنثی (option_pair_mm.py)
+```
+python option_pair_mm.py \
+  --call-symbol ضخودC \
+  --put-symbol ضخودP \
+  --underlying-symbol خودرو \
+  --strike 5000 \
+  --expiry 2026-06-20 \
+  --multiplier 1000 \
+  --start-date 1404-10-01 \
+  --end-date 1404-10-02 \
+  --pricing-model heston \
+  --risk-free-rate 0.25 \
+  --call-tick-size 1.0 \
+  --put-tick-size 1.0 \
+  --max-inventory 10 \
+  --buy-fee-rate 0.001 \
+  --sell-fee-rate 0.0015 \
+  --allow-short-pairs \
+  --output pair-results/khodro_pair
+```
+. تفسیر فایل‌های خروجی
+​quotes.csv / pair_quotes.csv: مظنه‌های شبیه‌سازی‌شده (bid/ask)، ارزش منصفانه، دلتا، موجودی و دلتای باقیمانده در هر بازه.
+​fills.csv / option_fills.csv / paired_fills.csv: معاملات پرشده صرفاً بر اساس عبور معامله بازار از مظنه‌ها، همراه با کارمزد و موجودی پس از معامله.
+​underlying_hedges.csv: سفارش‌های هج انجام‌شده روی دارایی پایه در options_mm.py.
+​summary.json: جمع‌بندی نهایی شامل pricing_model، net_pnl، cash، fees، موجودی‌های پایانی، skipped_crossed_quotes و نسخه‌برداری از config.
+​۹. عیب‌یابی سریع
+​تعداد معاملات (fill_count / paired_fill_count) صفر است: عرض اسپرد (min_half_spread_ticks یا volatility_spread_multiplier) را بررسی کنید یا ببینید skipped_crossed_quotes بالاست یا خیر.
+​هج انجام نمی‌شود (hedge_count == 0): اگر پوزیشن اختیار شورت است و سهم پایه اجازه فروش شورت ندارد، با allow_short_hedge=False سفارش هج رد می‌شود.
+​خطای عدم پوشش زمانی پایه: تاریخ شروع دفتر سفارش دارایی پایه باید مساوی یا زودتر از اولین مظنه اختیار باشد.
