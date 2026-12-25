@@ -1,0 +1,3 @@
+finpy-tse
+pandas
+pytest
