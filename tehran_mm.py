@@ -41,10 +41,11 @@ class MarketMakerConfig:
 
 
 def _timestamp_frame(data: pd.DataFrame, label: str) -> pd.DataFrame:
+    if data is None or data.empty:
+        raise ValueError(f"{label} data is empty")
+
     frame = data.copy()
-    if isinstance(frame.index, pd.MultiIndex):
-        frame = frame.reset_index()
-    elif not isinstance(frame.index, pd.RangeIndex):
+    if not isinstance(frame.index, pd.RangeIndex):
         frame = frame.reset_index()
 
     names = {str(column).strip().lower(): column for column in frame.columns}
@@ -126,11 +127,17 @@ def normalize_trades(trades: pd.DataFrame) -> pd.DataFrame:
 
 
 def _floor_tick(price: float, tick_size: float) -> float:
-    return math.floor(price / tick_size + 1e-12) * tick_size
+    return round(math.floor(price / tick_size + 1e-12) * tick_size, 8)
 
 
 def _ceil_tick(price: float, tick_size: float) -> float:
-    return math.ceil(price / tick_size - 1e-12) * tick_size
+    return round(math.ceil(price / tick_size - 1e-12) * tick_size, 8)
+
+
+def _floor_lot(volume: int, lot_size: int) -> int:
+    if volume <= 0:
+        return 0
+    return (volume // lot_size) * lot_size
 
 
 def backtest_market_making(
@@ -138,12 +145,7 @@ def backtest_market_making(
     trades: pd.DataFrame,
     config: MarketMakerConfig | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    """Replay snapshots and trades; only trade-throughs can fill resting quotes.
-
-    The fill model is intentionally explicit: it assumes a configurable fraction
-    of reported trade volume fills the simulated order and does not reconstruct
-    queue priority or infer aggressor side from the tape.
-    """
+    """Replay snapshots and trades; only trade-throughs can fill resting quotes."""
     config = config or MarketMakerConfig()
     book = normalize_order_book(order_book)
     tape = normalize_trades(trades)
@@ -152,7 +154,7 @@ def backtest_market_making(
     if tape.empty:
         raise ValueError("at least one valid intraday trade is required")
 
-    book["mid"] = (book["best_bid"] + book["best_ask"]) / 2
+    book["mid"] = (book["best_bid"] + book["best_ask"]) / 2.0
     total_size = book["bid_size"] + book["ask_size"]
     book["microprice"] = book["mid"]
     valid_sizes = total_size > 0
@@ -160,9 +162,9 @@ def backtest_market_making(
         book.loc[valid_sizes, "best_ask"] * book.loc[valid_sizes, "bid_size"]
         + book.loc[valid_sizes, "best_bid"] * book.loc[valid_sizes, "ask_size"]
     ) / total_size[valid_sizes]
-    log_returns = (book["mid"] / book["mid"].shift(1)).apply(
-        lambda value: math.log(value) if value > 0 else float("nan")
-    )
+
+    ratios = book["mid"] / book["mid"].shift(1)
+    log_returns = ratios.where(ratios > 0).map(math.log)
     book["volatility"] = (
         log_returns.rolling(config.volatility_lookback, min_periods=2)
         .std()
@@ -177,6 +179,11 @@ def backtest_market_making(
     quotes: list[dict[str, Any]] = []
     trade_cursor = 0
     peak_inventory = 0
+    skipped_crossed_quotes = 0
+
+    tape_times = tape["timestamp"].tolist()
+    tape_prices = tape["price"].astype(float).tolist()
+    tape_volumes = tape["volume"].astype(float).tolist()
 
     for index in range(len(book) - 1):
         row = book.iloc[index]
@@ -187,8 +194,9 @@ def backtest_market_making(
             config.tick_size * config.min_half_spread_ticks,
             mid * float(row["volatility"]) * config.volatility_multiplier,
         )
+        skew_ratio = min(max(position / config.max_inventory, -1.0), 1.0)
         center = float(row["microprice"]) - (
-            config.inventory_skew * position / config.max_inventory * half_spread
+            config.inventory_skew * skew_ratio * half_spread
         )
         bid = _floor_tick(center - half_spread, config.tick_size)
         ask = _ceil_tick(center + half_spread, config.tick_size)
@@ -197,9 +205,11 @@ def backtest_market_making(
             bid = max(bid, float(row["lower_limit"]))
         if pd.notna(row["upper_limit"]):
             ask = min(ask, float(row["upper_limit"]))
+
         bid = min(bid, float(row["best_ask"]) - config.tick_size)
         ask = max(ask, float(row["best_bid"]) + config.tick_size)
         if bid <= 0 or ask <= bid:
+            skipped_crossed_quotes += 1
             continue
 
         quotes.append(
@@ -216,57 +226,54 @@ def backtest_market_making(
         bid_remaining = config.order_size
         ask_remaining = config.order_size
 
-        while (
-            trade_cursor < len(tape)
-            and tape.iloc[trade_cursor]["timestamp"] <= quote_time
-        ):
+        while trade_cursor < len(tape_times) and tape_times[trade_cursor] <= quote_time:
             trade_cursor += 1
 
-        while (
-            trade_cursor < len(tape)
-            and tape.iloc[trade_cursor]["timestamp"] < next_time
-        ):
-            trade = tape.iloc[trade_cursor]
+        while trade_cursor < len(tape_times) and tape_times[trade_cursor] < next_time:
+            trade_price = tape_prices[trade_cursor]
+            raw_volume = tape_volumes[trade_cursor]
+            trade_time = tape_times[trade_cursor]
             trade_cursor += 1
-            volume = int(float(trade["volume"]) * config.execution_fraction)
-            volume = volume // config.lot_size * config.lot_size
-            volume = min(volume, config.order_size)
+
+            volume = _floor_lot(
+                min(int(raw_volume * config.execution_fraction), config.order_size),
+                config.lot_size,
+            )
             if volume <= 0:
                 continue
 
-            side = None
-            price = None
-            if float(trade["price"]) < bid:
-                volume = min(
-                    volume, bid_remaining, config.max_inventory - position
-                )
+            if trade_price < bid:
+                max_buy = config.max_inventory - position
+                fill_vol = _floor_lot(min(volume, bid_remaining, max_buy), config.lot_size)
+                if fill_vol <= 0:
+                    continue
                 side, price = "buy", bid
-            elif float(trade["price"]) > ask:
-                volume = min(volume, ask_remaining, position)
+                bid_remaining -= fill_vol
+                position += fill_vol
+                fee = price * fill_vol * config.fee_rate
+                cash -= price * fill_vol + fee
+            elif trade_price > ask:
+                fill_vol = _floor_lot(min(volume, ask_remaining, position), config.lot_size)
+                if fill_vol <= 0:
+                    continue
                 side, price = "sell", ask
-            if volume <= 0 or side is None or price is None:
+                ask_remaining -= fill_vol
+                position -= fill_vol
+                fee = price * fill_vol * config.fee_rate
+                cash += price * fill_vol - fee
+            else:
                 continue
 
-            volume = volume // config.lot_size * config.lot_size
-            if volume <= 0:
-                continue
-            fee = price * volume * config.fee_rate
-            cash += -price * volume - fee if side == "buy" else price * volume - fee
-            position += volume if side == "buy" else -volume
-            if side == "buy":
-                bid_remaining -= volume
-            else:
-                ask_remaining -= volume
             peak_inventory = max(peak_inventory, position)
             total_fees += fee
             fills.append(
                 {
-                    "timestamp": trade["timestamp"],
+                    "timestamp": trade_time,
                     "side": side,
                     "price": price,
-                    "volume": volume,
+                    "volume": fill_vol,
                     "fee": fee,
-                    "trade_price": float(trade["price"]),
+                    "trade_price": trade_price,
                     "inventory_after": position,
                 }
             )
@@ -296,15 +303,20 @@ def backtest_market_making(
         "buy_fills": sum(fill["side"] == "buy" for fill in fills),
         "sell_fills": sum(fill["side"] == "sell" for fill in fills),
         "max_inventory": peak_inventory,
+        "skipped_crossed_quotes": skipped_crossed_quotes,
         "config": asdict(config),
     }
     return quotes_frame, fills_frame, summary
 
 
 def fetch_finpy_data(
-    symbol: str, start_date: str, end_date: str
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    *,
+    jalali_date: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Fetch order-book and trade histories using finpy-tse's Jalali date API."""
+    """Fetch order-book and trade histories using finpy-tse."""
     try:
         import finpy_tse as fpy
     except ImportError as error:
@@ -316,7 +328,7 @@ def fetch_finpy_data(
         stock=symbol,
         start_date=start_date,
         end_date=end_date,
-        jalali_date=False,
+        jalali_date=jalali_date,
         combined_datatime=True,
         show_progress=False,
     )
@@ -324,13 +336,13 @@ def fetch_finpy_data(
         stock=symbol,
         start_date=start_date,
         end_date=end_date,
-        jalali_date=False,
+        jalali_date=jalali_date,
         combined_datatime=True,
         show_progress=False,
     )
     if order_book is None or trades is None:
         raise RuntimeError(
-            "finpy-tse returned no history; check the symbol, Jalali dates, "
+            "finpy-tse returned no history; check the symbol, dates, "
             "and data availability"
         )
     return order_book, trades
@@ -339,11 +351,16 @@ def fetch_finpy_data(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", required=True, help="TSE symbol, e.g. فولاد")
-    parser.add_argument("--start-date", required=True, help="Jalali date: YYYY-MM-DD")
-    parser.add_argument("--end-date", required=True, help="Jalali date: YYYY-MM-DD")
+    parser.add_argument("--start-date", required=True, help="Date: YYYY-MM-DD")
+    parser.add_argument("--end-date", required=True, help="Date: YYYY-MM-DD")
+    parser.add_argument("--gregorian", action="store_true", help="Treat dates as Gregorian")
     parser.add_argument("--tick-size", type=float, default=1.0)
     parser.add_argument("--order-size", type=int, default=100)
     parser.add_argument("--max-inventory", type=int, default=1_000)
+    parser.add_argument("--lot-size", type=int, default=1)
+    parser.add_argument("--execution-fraction", type=float, default=0.1)
+    parser.add_argument("--volatility-lookback", type=int, default=20)
+    parser.add_argument("--inventory-skew", type=float, default=0.5)
     parser.add_argument("--fee-rate", type=float, default=0.0)
     parser.add_argument("--output", type=Path, default=Path("results"))
     args = parser.parse_args()
@@ -352,10 +369,17 @@ def main() -> None:
         tick_size=args.tick_size,
         order_size=args.order_size,
         max_inventory=args.max_inventory,
+        lot_size=args.lot_size,
+        execution_fraction=args.execution_fraction,
+        volatility_lookback=args.volatility_lookback,
+        inventory_skew=args.inventory_skew,
         fee_rate=args.fee_rate,
     )
     order_book, trades = fetch_finpy_data(
-        args.symbol, args.start_date, args.end_date
+        args.symbol,
+        args.start_date,
+        args.end_date,
+        jalali_date=not args.gregorian,
     )
     quotes, fills, summary = backtest_market_making(order_book, trades, config)
 
